@@ -20,7 +20,7 @@
     "writing",
     "brainstorm"
   ],
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "main": "index.js",
   "icon": "./icon.svg",
   "exports": {
