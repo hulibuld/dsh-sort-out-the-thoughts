@@ -18,7 +18,8 @@ window.__ModuleLoader__.load({
 
     const API = '/plugins/dsh-sort-out-the-thoughts'
     const GENRES = ['文章', '演讲稿', '自媒体文稿', '其他']
-    const PHASE_LABELS = { 1: '梳理', 2: '批判', 3: '调研' }
+    const PHASE_LABELS = { 1: '扩知识面', 2: '增深度', 3: '梳理清晰' }
+    const PHASE_SHORT = { 1: '扩面', 2: '深挖', 3: '梳理' }
     const STAGE_LABELS = {
       raw: '刚起念',
       probing: '追问中',
@@ -303,14 +304,26 @@ window.__ModuleLoader__.load({
       return ''
     }
 
-    // 固定模板：每条随想进新会话时，前面是那句原文，后面跟同一句固定的开场话。
-    // 不按会话、不按内容拼变量，省掉所有算出来的部分，点下去就能开。
+    // 固定开场：兜底用。默认仍是一句，保持"点下去就能开、不用先懂概念"。
     const RESEARCH_OPENING = '先把这条想法梳理清楚：它到底在说什么，哪里还含糊，下一步该往哪儿想。'
 
-    function researchDraft(spark) {
+    // 按随想的样子挑一个更贴的开场角度。纯前端、看几个词就够，不调模型。
+    // 用户可以在弹出的输入框里改，所以这里只给一个合理的起点，不追求准。
+    function suggestOpening(spark) {
+      const t = String((spark && spark.text) || '')
+      if (/[？?]$/.test(t.trim())) return '先把这个问题问准：它到底在问什么，能不能拆成更好回答的小问题。'
+      if (/\d|多少|几|%|率|数据|统计/.test(t)) return '先把这个数字或事实核准：它从哪来、口径是什么，再想它能支撑什么判断。'
+      if (/为什么|为啥|原因|因为/.test(t)) return '先追问原因链：表层原因下面还有没有更根本的一层，用 5 Why 往下走。'
+      if (/怎么|如何|方法|步骤|做一期|选题/.test(t)) return '先把它变成一个能动手的方案：第一步做什么、要什么条件、怎么算做成。'
+      if (/该不该|要不要|是否|值不值/.test(t)) return '先把这个取舍讲清：两边各是什么、代价分别是什么、你更看重哪个。'
+      return RESEARCH_OPENING
+    }
+
+    function researchDraft(spark, opening) {
       const body = String((spark && spark.text) || '').trim()
-      if (!body) return RESEARCH_OPENING
-      return body + '\n\n' + RESEARCH_OPENING
+      const lead = opening && String(opening).trim() ? String(opening).trim() : RESEARCH_OPENING
+      if (!body) return lead
+      return body + '\n\n' + lead
     }
 
     // 开关状态变了（比如刚点过「去研究」），让所有还挂着的开关都去对一次账。
@@ -377,8 +390,8 @@ window.__ModuleLoader__.load({
       return draftOf(ctx, sessionId) === text ? '' : '输入框没能自动填上，本子里那句话可以直接复制'
     }
 
-    // 返回 { ok, sessionId, reason }；reason 只在要提示用户时给。
-    async function openResearchSession(spark) {
+    // 公共辅助：在当前工作区开一条新会话并写入草稿，返回 { ok, ctx, uiWorkspace, sessionId, reason }。
+    async function createSessionWithDraft(text) {
       const ctx = runtimeCtx
       if (!ctx || typeof ctx.get !== 'function') return { ok: false, reason: '插件还没挂好' }
 
@@ -406,9 +419,6 @@ window.__ModuleLoader__.load({
       }
       if (!workspaceId) return { ok: false, reason: '先打开一个工作区' }
 
-      const text = researchDraft(spark)
-
-      // 官方“新会话”通道自带草稿初始化：prompt 就是输入框里的内容。
       try {
         uiWorkspace.startSession(workspaceId, { prompt: text, clearPreviousDraft: true, whenDraftExists: 'replace' })
       } catch (error) {
@@ -416,7 +426,6 @@ window.__ModuleLoader__.load({
       }
 
       let sessionId = await waitForNewSession(ctx, before)
-      // 复用当前那条空白会话时不会冒出新 id，此时目标就是它本身。
       if (!sessionId) sessionId = mainViewSessionId(sessionCatalog(ctx)) || here
       if (!sessionId && typeof uiWorkspace.connectWorkspace === 'function') {
         try {
@@ -427,45 +436,66 @@ window.__ModuleLoader__.load({
         }
       }
       if (!sessionId) return { ok: false, reason: '新会话没建成，再点一次' }
+      return { ok: true, ctx, uiWorkspace, sessionId }
+    }
 
-      // 把这条会话的梳理开关打开、把随想记成一条思路，
-      // 这样用户按回车那一轮已经带着梳理提示词。
-      // 这一步必须成功——开关没跟着亮，用户就得自己再点一次。
+    // 返回 { ok, sessionId, reason }；reason 只在要提示用户时给。
+    async function openResearchSession(spark, opening) {
+      const text = researchDraft(spark, opening)
+      const created = await createSessionWithDraft(text)
+      if (!created.ok) return created
+      const { ctx, uiWorkspace, sessionId } = created
+
+      let started = null
       try {
-        const data = await apiPost('/spark/start', { id: spark.id, sessionId })
-        if (!data || data.active !== true) {
-          // 服务端没回报 active，再补一次显式开关，别让按钮停在「关」。
-          await apiPost('/toggle', { sessionId, on: true })
-        }
+        started = await apiPost('/spark/start', { id: spark.id, sessionId, opening })
       } catch (error) {
-        try {
-          await apiPost('/toggle', { sessionId, on: true })
-        } catch (inner) {
-          /* 真开不了也得把输入框填上，用户自己点开关 */
-        }
+        started = null
       }
-      // 先把界面切过去，用户马上就能看到新会话；开开关、填草稿都在后面并行做。
+      if (!started || !started.ok || started.active !== true) {
+        try { await apiPost('/toggle', { sessionId, on: true }) } catch (inner) { /* 用户可自己点 */ }
+      }
+
       try {
         if (typeof uiWorkspace.openSession === 'function') uiWorkspace.openSession(sessionId)
       } catch (error) {
         /* 已经在新会话里就算了 */
       }
+      announceModeChanged()
 
-      // 把这条会话的梳理开关打开、把随想记成一条思路，
-      // 这样用户按回车那一轮已经带着梳理提示词。
-      // 这一步必须成功——开关没跟着亮，用户就得自己再点一次。
+      const problem = await ensureDraft(ctx, sessionId, text)
+      return { ok: true, sessionId, reason: problem }
+    }
+
+    // 从已有思路打开新会话继续梳理。
+    async function openContinueThoughtSession(thought) {
+      const phase = Number(thought.phase) || 1
+      const phaseName = PHASE_LABELS[phase] || `第${phase}段`
+      const lines = [
+        `请继续梳理我之前的思路「${thought.title || '未命名想法'}」（id: ${thought.id}），当前在第 ${phase} 段「${phaseName}」。`,
+      ]
+      if (thought.summary) lines.push(`主旨：${thought.summary}`)
+      lines.push('请先读取这条思路的现有内容，帮我接着往下推进。')
+      const text = lines.join('\n')
+
+      const created = await createSessionWithDraft(text)
+      if (!created.ok) return created
+      const { ctx, uiWorkspace, sessionId } = created
+
+      let bound = null
       try {
-        const data = await apiPost('/spark/start', { id: spark.id, sessionId })
-        if (!data || data.active !== true) {
-          // 服务端没回报 active，再补一次显式开关，别让按钮停在「关」。
-          await apiPost('/toggle', { sessionId, on: true })
-        }
+        bound = await apiPost('/thought/continue', { id: thought.id, sessionId })
       } catch (error) {
-        try {
-          await apiPost('/toggle', { sessionId, on: true })
-        } catch (inner) {
-          /* 真开不了也得把输入框填上，用户自己点开关 */
-        }
+        bound = null
+      }
+      if (!bound || !bound.ok || bound.active !== true) {
+        try { await apiPost('/toggle', { sessionId, on: true }) } catch (inner) { /* 用户可自己点 */ }
+      }
+
+      try {
+        if (typeof uiWorkspace.openSession === 'function') uiWorkspace.openSession(sessionId)
+      } catch (error) {
+        /* 已经在新会话里就算了 */
       }
       announceModeChanged()
 
@@ -477,17 +507,35 @@ window.__ModuleLoader__.load({
     function useSparkBook() {
       const [text, setText] = useState('')
       const [items, setItems] = useState([])
+      const [groups, setGroups] = useState([])
       const [busy, setBusy] = useState('')
       const [flash, setFlash] = useState('')
       const [loaded, setLoaded] = useState(false)
+      const [query, setQuery] = useState('')
+      const [starredOnly, setStarredOnly] = useState(false)
+      const [group, setGroup] = useState('')
+      const [total, setTotal] = useState(0)
+      const [starred, setStarred] = useState(0)
 
+      // 过滤一律走服务端：/sparks 支持 q / starred / group，前端只管传参和显示。
       const load = useCallback(
-        () =>
-          apiGet('/sparks')
-            .then((data) => setItems(data && Array.isArray(data.sparks) ? data.sparks : []))
+        () => {
+          const params = []
+          if (query.trim()) params.push('q=' + encodeURIComponent(query.trim()))
+          if (starredOnly) params.push('starred=1')
+          if (group) params.push('group=' + encodeURIComponent(group))
+          const url = '/sparks' + (params.length ? '?' + params.join('&') : '')
+          return apiGet(url)
+            .then((data) => {
+              setItems(data && Array.isArray(data.sparks) ? data.sparks : [])
+              setGroups(data && Array.isArray(data.groups) ? data.groups : [])
+              if (data && typeof data.total === 'number') setTotal(data.total)
+              if (data && typeof data.starred === 'number') setStarred(data.starred)
+            })
             .catch(() => {})
-            .then(() => setLoaded(true)),
-        [],
+            .then(() => setLoaded(true))
+        },
+        [query, starredOnly, group],
       )
 
       useEffect(() => {
@@ -525,19 +573,60 @@ window.__ModuleLoader__.load({
         [busy, load],
       )
 
-      // 从这条随想开一条新会话，把话写进新会话的输入框，并顺手开好梳理开关。
+      const toggleStar = useCallback(
+        (id) => {
+          if (busy) return
+          apiPost('/spark/star', { id })
+            .then(() => load())
+            .catch(() => setFlash('星标没存上'))
+        },
+        [busy, load],
+      )
+
+      // 编辑：以后端为准，改完重新拉一次。
+      const edit = useCallback(
+        (id, value) => {
+          if (busy || !String(value || '').trim()) return
+          setBusy(id)
+          apiPost('/spark/update', { id, text: value })
+            .then(() => load().then(() => setFlash('改好了')))
+            .catch(() => setFlash('没改成'))
+            .then(() => setBusy(''))
+        },
+        [busy, load],
+      )
+
+      // 把勾选的随想合成一条思路。
+      const merge = useCallback(
+        (ids, sessionId, onDone) => {
+          if (busy || !ids.length) return
+          setBusy('merge')
+          apiPost('/spark/merge', { ids, sessionId })
+            .then((data) => {
+              if (data && data.ok) {
+                setFlash(`合成 ${data.merged} 条随想`)
+                load()
+                if (onDone) onDone()
+              } else setFlash('没合成，再试一次')
+            })
+            .catch(() => setFlash('没合成，再试一次'))
+            .then(() => setBusy(''))
+        },
+        [busy, load],
+      )
+
+      // 从一条随想开新会话；opening 是可改的开场角度，不传就按内容猜一个。
       const start = useCallback(
-        (id, onDone) => {
+        (id, opening) => {
           if (busy) return
           const spark = (items || []).find((item) => item.id === id)
           if (!spark) return
           setBusy(id)
-          openResearchSession(spark)
+          openResearchSession(spark, opening)
             .then((result) => {
               if (result && result.ok) {
                 setFlash(result.reason || '新会话开好了，输入框里已经写好')
                 load()
-                if (onDone) onDone()
               } else {
                 setFlash((result && result.reason) || '没开成，再试一次')
               }
@@ -548,7 +637,10 @@ window.__ModuleLoader__.load({
         [busy, items, load],
       )
 
-      return { text, setText, items, busy, flash, loaded, add, remove, start }
+      return {
+        text, setText, items, groups, busy, flash, loaded, query, setQuery, starredOnly, setStarredOnly,
+        group, setGroup, total, starred, add, remove, toggleStar, edit, merge, start,
+      }
     }
 
     function SparkComposer(props) {
@@ -625,102 +717,265 @@ window.__ModuleLoader__.load({
       )
     }
 
+    function SparkRow(props) {
+      const { spark, busy, sessionId, onStart, onRemove, onStar, onEdit, selected, onSelect, selectable } = props
+      const [editing, setEditing] = useState(false)
+      const [draft, setDraft] = useState(spark.text)
+      const [openingOpen, setOpeningOpen] = useState(false)
+      const [openingDraft, setOpeningDraft] = useState('')
+
+      useEffect(() => {
+        if (!editing) setDraft(spark.text)
+      }, [spark.text, editing])
+
+      const beginEdit = () => {
+        setDraft(spark.text)
+        setEditing(true)
+      }
+      const save = () => {
+        const value = draft.trim()
+        if (value && value !== spark.text) onEdit(spark.id, value)
+        setEditing(false)
+      }
+      const openResearchPrompt = () => {
+        if (openingOpen) {
+          setOpeningOpen(false)
+          return
+        }
+        setOpeningDraft(suggestOpening(spark))
+        setOpeningOpen(true)
+      }
+      const submitResearch = () => {
+        setOpeningOpen(false)
+        onStart(spark.id, openingDraft)
+      }
+
+      const tinyBtn = { padding: 0, border: 'none', background: 'transparent', fontFamily: HAND_FONT, lineHeight: '20px', cursor: 'pointer' }
+      return h(
+        'div',
+        { key: spark.id, style: { paddingTop: 4, borderTop: '1px dashed var(--st-line)' } },
+        h(
+          'div',
+          { style: { display: 'flex', alignItems: 'flex-start', gap: 6 } },
+          selectable
+            ? h('input', { type: 'checkbox', checked: Boolean(selected), onChange: () => onSelect(spark.id), style: { marginTop: 4, accentColor: 'var(--st-accent)' } })
+            : null,
+          h(
+            'button',
+            {
+              type: 'button',
+              onClick: () => onStar(spark.id),
+              disabled: Boolean(busy),
+              title: spark.starred ? '取消星标' : '标星标（会排到最前）',
+              style: { ...tinyBtn, fontSize: 14, color: spark.starred ? 'var(--st-accent)' : 'var(--st-faint)' },
+            },
+            spark.starred ? '★' : '☆',
+          ),
+          h(
+            'div',
+            {
+              onDoubleClick: beginEdit,
+              title: '双击改字',
+              style: {
+                flex: '1 1 auto', fontFamily: HAND_FONT, fontSize: 14, lineHeight: NOTE_LINE + 'px',
+                color: 'var(--st-ink)', whiteSpace: 'pre-wrap', wordBreak: 'break-word',
+              },
+            },
+            editing
+              ? h('input', {
+                  autoFocus: true, value: draft,
+                  onChange: (e) => setDraft(e.target.value),
+                  onBlur: save,
+                  onKeyDown: (e) => { if (e.key === 'Enter' && !(e.nativeEvent && e.nativeEvent.isComposing)) { e.preventDefault(); save() } if (e.key === 'Escape') setEditing(false) },
+                  style: { width: '100%', boxSizing: 'border-box', fontFamily: HAND_FONT, fontSize: 14, border: 'none', borderBottom: '1px solid var(--st-accent)', outline: 'none', background: 'transparent', color: 'var(--st-ink)' },
+                })
+              : spark.text,
+          ),
+        ),
+        h(
+          'div',
+          { style: { display: 'flex', alignItems: 'center', gap: 8, paddingBottom: 4, paddingLeft: selectable ? 26 : 20 } },
+          h('button', {
+            type: 'button', onClick: openResearchPrompt, disabled: Boolean(busy),
+            title: '新开一条会话，把这条随想写进输入框，并打开梳理模式',
+            style: { ...tinyBtn, fontSize: 12.5, color: 'var(--st-accent)', textDecoration: 'underline', textDecorationStyle: 'dotted' },
+          }, spark.thoughtId ? '再研究一次 →' : '去研究 →'),
+          h('button', {
+            type: 'button', onClick: beginEdit, disabled: Boolean(busy),
+            style: { ...tinyBtn, fontSize: 11, color: 'var(--st-faint)' },
+          }, '改字'),
+          h('button', {
+            type: 'button', onClick: () => onRemove(spark.id), disabled: Boolean(busy),
+            title: '删掉这条随想',
+            style: { ...tinyBtn, fontSize: 11, color: 'var(--st-faint)' },
+          }, '撕掉'),
+          Array.isArray(spark.tags) && spark.tags.length
+            ? h('span', { style: { fontSize: 10, color: 'var(--st-faint)' } }, spark.tags.map((t) => '#' + t).join(' '))
+            : null,
+          sessionId ? null : h('span', { style: { fontSize: 10, color: 'var(--st-faint)' } }, '（先开个对话）'),
+          h('span', { style: { marginLeft: 'auto', fontFamily: HAND_FONT, fontSize: 10.5, color: 'var(--st-faint)' } }, formatTime(spark.createdAt)),
+        ),
+        openingOpen
+          ? h(
+              'div',
+              { style: { display: 'flex', alignItems: 'center', gap: 6, padding: '2px 0 6px ' + (selectable ? 26 : 20) + 'px' } },
+              h('input', {
+                type: 'text',
+                autoFocus: true,
+                value: openingDraft,
+                onChange: (e) => setOpeningDraft(e.target.value),
+                placeholder: '开场角度（可留空，回车开梳）',
+                onKeyDown: (e) => {
+                  if (e.key === 'Enter' && !(e.nativeEvent && e.nativeEvent.isComposing)) {
+                    e.preventDefault()
+                    submitResearch()
+                  } else if (e.key === 'Escape') {
+                    setOpeningOpen(false)
+                  }
+                },
+                style: {
+                  flex: '1 1 auto',
+                  minWidth: 0,
+                  boxSizing: 'border-box',
+                  padding: '2px 6px',
+                  border: '1px solid var(--st-accent)',
+                  borderRadius: 4,
+                  background: 'var(--st-sheet)',
+                  color: 'var(--st-ink)',
+                  fontFamily: HAND_FONT,
+                  fontSize: 12,
+                  outline: 'none',
+                },
+              }),
+              h('button', {
+                type: 'button',
+                onClick: submitResearch,
+                disabled: Boolean(busy),
+                style: {
+                  padding: '2px 7px',
+                  border: '1px solid var(--st-accent)',
+                  borderRadius: 4,
+                  background: 'var(--st-accent)',
+                  color: '#FFF8EC',
+                  fontFamily: HAND_FONT,
+                  fontSize: 11.5,
+                  cursor: 'pointer',
+                },
+              }, '开梳'),
+              h('button', {
+                type: 'button',
+                onClick: () => setOpeningOpen(false),
+                style: { ...tinyBtn, fontSize: 11, color: 'var(--st-faint)' },
+              }, '取消'),
+            )
+          : null,
+      )
+    }
+
     function SparkRows(props) {
-      const { items, busy, sessionId, loaded, onStart, onRemove } = props
+      const { items, groups, busy, sessionId, loaded, onStart, onRemove, onStar, onEdit, selected, onSelect, selectable } = props
       if (!items.length) {
         return h(
           'div',
           { style: { fontFamily: HAND_FONT, fontSize: 13, lineHeight: NOTE_LINE + 'px', color: 'var(--st-faint)', paddingTop: 4 } },
-          loaded ? '还空着。想到什么先写一句。' : '翻页中…',
+          loaded ? '这里没有随想。想想是不是筛选条件太窄了。' : '翻页中…',
         )
       }
-      return h(
-        'div',
-        { style: { display: 'flex', flexDirection: 'column' } },
-        items.map((spark) =>
-          h(
-            'div',
-            { key: spark.id, style: { paddingTop: 2 } },
+      const renderRow = (spark) =>
+        h(SparkRow, {
+          key: spark.id,
+          spark, busy, sessionId, onStart, onRemove, onStar, onEdit,
+          selected: selected && selected.has(spark.id), onSelect, selectable,
+        })
+      if (Array.isArray(groups) && groups.length > 0) {
+        return h(
+          'div',
+          { style: { display: 'flex', flexDirection: 'column', gap: 6 } },
+          groups.map((g) =>
             h(
               'div',
-              {
-                style: {
-                  fontFamily: HAND_FONT,
-                  fontSize: 14,
-                  lineHeight: NOTE_LINE + 'px',
-                  color: 'var(--st-ink)',
-                  whiteSpace: 'pre-wrap',
-                  wordBreak: 'break-word',
-                },
-              },
-              spark.text,
-            ),
-            h(
-              'div',
-              { style: { display: 'flex', alignItems: 'center', gap: 8, paddingBottom: 4 } },
+              { key: g.key },
               h(
-                'button',
-                {
-                  type: 'button',
-                  onClick: () => onStart(spark.id),
-                  disabled: Boolean(busy),
-                  title: '新开一条会话，把这条随想写进输入框，并打开梳理模式',
-                  style: {
-                    padding: 0,
-                    border: 'none',
-                    background: 'transparent',
-                    color: 'var(--st-accent)',
-                    fontFamily: HAND_FONT,
-                    fontSize: 12.5,
-                    lineHeight: '20px',
-                    cursor: busy ? 'progress' : 'pointer',
-                    textDecoration: 'underline',
-                    textDecorationStyle: 'dotted',
-                  },
-                },
-                spark.thoughtId ? '再研究一次 →' : '去研究 →',
+                'div',
+                { style: { fontFamily: HAND_FONT, fontSize: 11, fontWeight: 700, color: 'var(--st-faint)', padding: '6px 0 2px', letterSpacing: '0.04em' } },
+                g.label,
               ),
-              h(
-                'button',
-                {
-                  type: 'button',
-                  onClick: () => onRemove(spark.id),
-                  disabled: Boolean(busy),
-                  style: {
-                    padding: 0,
-                    border: 'none',
-                    background: 'transparent',
-                    color: 'var(--st-faint)',
-                    fontFamily: HAND_FONT,
-                    fontSize: 11,
-                    lineHeight: '20px',
-                    cursor: 'pointer',
-                  },
-                },
-                '撕掉',
-              ),
-              sessionId ? null : h('span', { style: { fontSize: 10, color: 'var(--st-faint)' } }, '（先开个对话）'),
-              h(
-                'span',
-                { style: { marginLeft: 'auto', fontFamily: HAND_FONT, fontSize: 10.5, color: 'var(--st-faint)' } },
-                formatTime(spark.createdAt),
-              ),
+              ...(Array.isArray(g.items) ? g.items.map(renderRow) : []),
             ),
           ),
-        ),
-      )
+        )
+      }
+      return h('div', { style: { display: 'flex', flexDirection: 'column' } }, items.map(renderRow))
     }
 
     // 悬浮挂件：同一颗东西两种形态。球 ↔ 本子，位置共享，收起来就变回球。
     function SparkDock(props) {
       const sessionId = useCurrentSession(props.currentSession)
       const book = useSparkBook()
-      const [prefs] = usePrefs()
+      const [prefs, updatePrefs] = usePrefs()
       const [state, setState] = useState(readDockState)
       const [drag, setDrag] = useState(null)
+      const [selected, setSelected] = useState(() => new Set())
+      const [mergeMode, setMergeMode] = useState(false)
+      const [hideToast, setHideToast] = useState(false)
+      const [ballMenu, setBallMenu] = useState(null)
       const gesture = useRef(null)
       const shown = useRef({ x: 0, y: 0 })
       const panelDragged = useRef(false)
+      const hideToastTimer = useRef(null)
+
+      const clearHideToast = useCallback(() => {
+        if (hideToastTimer.current) {
+          clearTimeout(hideToastTimer.current)
+          hideToastTimer.current = null
+        }
+        setHideToast(false)
+      }, [])
+
+      const hideDock = useCallback(() => {
+        setBallMenu(null)
+        setState((prev) => ({ ...prev, open: false }))
+        updatePrefs({ dockHidden: true })
+        if (hideToastTimer.current) clearTimeout(hideToastTimer.current)
+        setHideToast(true)
+        hideToastTimer.current = setTimeout(() => {
+          hideToastTimer.current = null
+          setHideToast(false)
+        }, 4000)
+      }, [updatePrefs])
+
+      const undoHide = useCallback(() => {
+        clearHideToast()
+        updatePrefs({ dockHidden: false })
+      }, [clearHideToast, updatePrefs])
+
+      useEffect(() => () => {
+        if (hideToastTimer.current) clearTimeout(hideToastTimer.current)
+      }, [])
+
+      useEffect(() => {
+        if (!ballMenu) return undefined
+        const close = () => setBallMenu(null)
+        const onKey = (e) => { if (e.key === 'Escape') setBallMenu(null) }
+        window.addEventListener('pointerdown', close)
+        window.addEventListener('keydown', onKey)
+        return () => {
+          window.removeEventListener('pointerdown', close)
+          window.removeEventListener('keydown', onKey)
+        }
+      }, [ballMenu])
+
+      const toggleSelect = (id) => {
+        setSelected((prev) => {
+          const next = new Set(prev)
+          if (next.has(id)) next.delete(id)
+          else next.add(id)
+          return next
+        })
+      }
+      const doMerge = () => {
+        book.merge([...selected], sessionId, () => { setSelected(new Set()); setMergeMode(false) })
+      }
 
       const theme = THEME_BY_ID[state.theme] || THEMES[0]
       const panelHeight = state.expanded ? PANEL_TALL : PANEL_SHORT
@@ -788,6 +1043,7 @@ window.__ModuleLoader__.load({
       const startDrag = (kind, event) => {
         if (event.button !== 0) return
         if (event.target && event.target.closest && event.target.closest('[data-no-drag]')) return
+        setBallMenu(null)
         gesture.current = { moved: 0 }
         setDrag({ kind, atX: event.clientX, atY: event.clientY, fromX: shown.current.x, fromY: shown.current.y })
         event.preventDefault()
@@ -810,61 +1066,159 @@ window.__ModuleLoader__.load({
         '--st-accent': theme.accent,
       }
 
-      // 设置里把挂件关了，就整颗球都不渲染（想找回来回设置里再打开）
-      if (prefs.dockHidden) return null
-
-      if (!state.open) {
+      // 隐藏后若还在 4 秒撤销期内，仅显示右下角撤销条，不渲染球和面板。
+      if (prefs.dockHidden && !hideToast) return null
+      if (prefs.dockHidden) {
         return h(
           'div',
           {
-            onPointerDown: (event) => startDrag('ball', event),
-            onPointerMove: track,
-            title: '随想记录本：想到什么先记下来',
-            role: 'button',
-            'aria-label': '打开随想记录本',
-            'aria-expanded': 'false',
+            role: 'status',
             style: {
-              ...vars,
               position: 'fixed',
-              left: ballAt.x,
-              top: ballAt.y,
-              width: BALL_SIZE,
-              height: BALL_SIZE,
-              borderRadius: '50%',
+              right: 20,
+              bottom: 20,
+              zIndex: 960,
               display: 'flex',
               alignItems: 'center',
-              justifyContent: 'center',
-              background: 'radial-gradient(circle at 32% 26%, color-mix(in srgb, ' + theme.base + ' 92%, white) 0%, ' + theme.base + ' 46%, ' + theme.coverEdge + ' 100%)',
+              gap: 10,
+              padding: '8px 12px',
+              borderRadius: 10,
               border: '1px solid ' + theme.coverEdge,
-              boxShadow: '0 10px 24px rgba(40,32,20,0.26), inset 0 1px 0 rgba(255,255,255,0.7)',
-              cursor: drag ? 'grabbing' : 'grab',
-              zIndex: 950,
-              touchAction: 'none',
-              userSelect: 'none',
+              background: theme.base,
+              color: theme.ink,
+              boxShadow: '0 8px 22px rgba(40,32,20,0.22)',
+              fontSize: 12,
+              lineHeight: 1.4,
             },
           },
-          h('span', { 'aria-hidden': 'true', style: { fontSize: 26, lineHeight: 1 } }, '📒'),
-          book.items.length
+          h('span', null, '悬浮球已隐藏，可在 设置 → Thoughts Center 重新显示'),
+          h(
+            'button',
+            {
+              type: 'button',
+              onClick: undoHide,
+              style: {
+                padding: '2px 8px',
+                borderRadius: 6,
+                border: '1px solid ' + theme.accent,
+                background: theme.accent,
+                color: '#FFF8EC',
+                fontSize: 11.5,
+                fontWeight: 600,
+                cursor: 'pointer',
+              },
+            },
+            '撤销',
+          ),
+        )
+      }
+
+      if (!state.open) {
+        return h(
+          React.Fragment,
+          null,
+          h(
+            'div',
+            {
+              onPointerDown: (event) => startDrag('ball', event),
+              onPointerMove: track,
+              onContextMenu: (event) => {
+                event.preventDefault()
+                const view = viewportSize()
+                setBallMenu({
+                  x: Math.max(8, Math.min(event.clientX, view.w - 136)),
+                  y: Math.max(8, Math.min(event.clientY, view.h - 46)),
+                })
+              },
+              title: '随想记录本：点击展开，拖动换位，右键可隐藏',
+              role: 'button',
+              'aria-label': '打开随想记录本',
+              'aria-expanded': 'false',
+              style: {
+                ...vars,
+                position: 'fixed',
+                left: ballAt.x,
+                top: ballAt.y,
+                width: BALL_SIZE,
+                height: BALL_SIZE,
+                borderRadius: '50%',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                background: 'radial-gradient(circle at 32% 26%, color-mix(in srgb, ' + theme.base + ' 92%, white) 0%, ' + theme.base + ' 46%, ' + theme.coverEdge + ' 100%)',
+                border: '1px solid ' + theme.coverEdge,
+                boxShadow: '0 10px 24px rgba(40,32,20,0.26), inset 0 1px 0 rgba(255,255,255,0.7)',
+                cursor: drag ? 'grabbing' : 'grab',
+                zIndex: 950,
+                touchAction: 'none',
+                userSelect: 'none',
+              },
+            },
+            h('span', { 'aria-hidden': 'true', style: { fontSize: 26, lineHeight: 1 } }, '📒'),
+            book.total
+              ? h(
+                  'span',
+                  {
+                    style: {
+                      position: 'absolute',
+                      top: -2,
+                      right: -2,
+                      minWidth: 18,
+                      height: 18,
+                      padding: '0 4px',
+                      borderRadius: 9,
+                      background: theme.accent,
+                      color: '#FFF8EC',
+                      fontSize: 10,
+                      lineHeight: '18px',
+                      textAlign: 'center',
+                      fontWeight: 600,
+                    },
+                  },
+                  String(book.total),
+                )
+              : null,
+          ),
+          ballMenu
             ? h(
-                'span',
+                'div',
                 {
+                  role: 'menu',
+                  onPointerDown: (e) => e.stopPropagation(),
                   style: {
-                    position: 'absolute',
-                    top: -2,
-                    right: -2,
-                    minWidth: 18,
-                    height: 18,
-                    padding: '0 4px',
-                    borderRadius: 9,
-                    background: theme.accent,
-                    color: '#FFF8EC',
-                    fontSize: 10,
-                    lineHeight: '18px',
-                    textAlign: 'center',
-                    fontWeight: 600,
+                    position: 'fixed',
+                    left: ballMenu.x,
+                    top: ballMenu.y,
+                    zIndex: 965,
+                    minWidth: 120,
+                    padding: 4,
+                    borderRadius: 8,
+                    border: '1px solid ' + theme.coverEdge,
+                    background: theme.base,
+                    boxShadow: '0 8px 20px rgba(40,32,20,0.24)',
                   },
                 },
-                String(book.items.length),
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    role: 'menuitem',
+                    onClick: hideDock,
+                    style: {
+                      display: 'block',
+                      width: '100%',
+                      padding: '5px 10px',
+                      border: 'none',
+                      borderRadius: 5,
+                      background: 'transparent',
+                      color: theme.ink,
+                      fontSize: 12,
+                      textAlign: 'left',
+                      cursor: 'pointer',
+                    },
+                  },
+                  '隐藏悬浮球',
+                ),
               )
             : null,
         )
@@ -946,6 +1300,28 @@ window.__ModuleLoader__.load({
         },
         h('span', { style: { fontFamily: HAND_FONT, fontSize: 15.5, fontWeight: 700, letterSpacing: '0.04em', color: theme.ink } }, '随想记录本'),
         h('div', { 'data-no-drag': 'true', style: { display: 'flex', alignItems: 'center', gap: 5, marginLeft: 'auto' } }, swatches),
+        h(
+          'button',
+          {
+            type: 'button',
+            'data-no-drag': 'true',
+            onClick: hideDock,
+            title: '隐藏悬浮球（可在 设置 → Thoughts Center 重新显示）',
+            style: {
+              height: 22,
+              padding: '0 6px',
+              marginLeft: 4,
+              border: '1px solid ' + theme.coverEdge,
+              borderRadius: 11,
+              background: 'transparent',
+              color: theme.faint,
+              fontSize: 11,
+              lineHeight: '20px',
+              cursor: 'pointer',
+            },
+          },
+          '隐藏',
+        ),
         h(
           'button',
           {
@@ -1049,15 +1425,38 @@ window.__ModuleLoader__.load({
           ? h(
               'div',
               {
-                style: {
-                  padding: '0 14px 6px 44px',
-                  color: 'var(--st-faint)',
-                  fontFamily: HAND_FONT,
-                  fontSize: 11.5,
-                  lineHeight: '17px',
-                },
+                'data-no-drag': 'true',
+                style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6, padding: '0 14px 6px 44px' },
               },
-              '点「去研究」会新开一条会话，这句话已经写进输入框；想定方向就在最后补一句。',
+              h('input', {
+                type: 'search', value: book.query,
+                onChange: (e) => book.setQuery(e.target.value),
+                placeholder: '搜随想 / #标签',
+                title: '输入就筛选，正文和 #标签都能搜',
+                style: { flex: '1 1 120px', minWidth: 90, boxSizing: 'border-box', padding: '3px 8px', border: '1px solid var(--st-line)', borderRadius: 4, background: 'var(--st-sheet)', color: 'var(--st-ink)', fontFamily: HAND_FONT, fontSize: 12, outline: 'none' },
+              }),
+              h('button', {
+                type: 'button', onClick: () => book.setStarredOnly(!book.starredOnly),
+                title: '只看星标随想',
+                style: { padding: '3px 7px', border: '1px solid var(--st-line)', borderRadius: 4, background: book.starredOnly ? 'var(--st-cover)' : 'transparent', color: book.starredOnly ? 'var(--st-accent)' : 'var(--st-faint)', fontFamily: HAND_FONT, fontSize: 12, cursor: 'pointer' },
+              }, '★ ' + book.starred),
+              h('button', {
+                type: 'button', onClick: () => book.setGroup(book.group === 'day' ? '' : 'day'),
+                title: '按日期分组',
+                style: { padding: '3px 7px', border: '1px solid var(--st-line)', borderRadius: 4, background: book.group === 'day' ? 'var(--st-cover)' : 'transparent', color: 'var(--st-faint)', fontFamily: HAND_FONT, fontSize: 12, cursor: 'pointer' },
+              }, '按天'),
+              h('button', {
+                type: 'button', onClick: () => { setMergeMode(!mergeMode); setSelected(new Set()) },
+                title: '勾选多条随想，合成一条思路',
+                style: { padding: '3px 7px', border: '1px solid var(--st-line)', borderRadius: 4, background: mergeMode ? 'var(--st-cover)' : 'transparent', color: 'var(--st-faint)', fontFamily: HAND_FONT, fontSize: 12, cursor: 'pointer' },
+              }, mergeMode ? '取消' : '合并'),
+              mergeMode && selected.size
+                ? h('button', {
+                    type: 'button', onClick: doMerge, disabled: Boolean(book.busy),
+                    title: '把勾选的随想合成一条思路',
+                    style: { padding: '3px 8px', border: '1px solid var(--st-accent)', borderRadius: 4, background: 'var(--st-accent)', color: 'var(--st-base)', fontFamily: HAND_FONT, fontSize: 12, cursor: 'pointer' },
+                  }, `合成 ${selected.size} 条`)
+                : null,
             )
           : null,
         state.expanded
@@ -1077,11 +1476,17 @@ window.__ModuleLoader__.load({
               h('div', { 'aria-hidden': 'true', style: MARGIN_RULE }),
               h(SparkRows, {
                 items: book.items,
+                groups: book.groups,
                 busy: book.busy,
                 loaded: book.loaded,
                 sessionId,
-                onStart: (id) => book.start(id),
+                onStart: (id, opening) => book.start(id, opening),
                 onRemove: book.remove,
+                onStar: book.toggleStar,
+                onEdit: book.edit,
+                selectable: mergeMode,
+                selected,
+                onSelect: toggleSelect,
               }),
             )
           : null,
@@ -1131,22 +1536,23 @@ window.__ModuleLoader__.load({
         }
       }, [sessionId, applyState])
 
-      // 隔几秒对一次账：AI 在会话里把段推进了，按钮不能还停在上一段；
-      // 关着的时候也要查——点过「去研究」之后，开关是服务端替它打开的，
-      // 本地不主动查就会一直显示「关」。
+      // 仅在梳理模式开启时轮询对账；关闭时停掉定时器，靠 focus 与 mode 事件即时同步。
       useEffect(() => {
         if (!sessionId || !ready) return undefined
-        const tick = () => {
-          if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
-          refresh()
+        let timer = null
+        if (on) {
+          const tick = () => {
+            if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+            refresh()
+          }
+          timer = setInterval(tick, 2500)
         }
-        const timer = setInterval(tick, on ? 2500 : 4000)
         const onFocus = () => refresh()
         const onMode = () => refresh()
         window.addEventListener('focus', onFocus)
         window.addEventListener('dsh-sort-out-the-thoughts:mode', onMode)
         return () => {
-          clearInterval(timer)
+          if (timer) clearInterval(timer)
           window.removeEventListener('focus', onFocus)
           window.removeEventListener('dsh-sort-out-the-thoughts:mode', onMode)
         }
@@ -1217,103 +1623,96 @@ window.__ModuleLoader__.load({
 
       const phase = current ? Number(current.phase) || 1 : 0
       const missing = pending && Array.isArray(pending.items) ? pending.items.filter((item) => !item.ok) : []
-      const advanceLabel = !current
-        ? ''
-        : pending
-          ? `还差 ${missing.length} 项 · 仍要推进`
-          : phase >= 3
-            ? '定稿归档'
-            : `推进到第${phase + 1}段`
-
+      const debate = current && current.debate ? current.debate : null
       const advanceTitle = !current
-        ? ''
+        ? '先跟 AI 聊两句，让它把这一段记一次；存过之后这里就能推进了。'
         : pending
           ? '这一段还缺：' + missing.map((item) => item.label).join('；') + '。再点一次就不管这些直接推进。'
           : phase >= 3
             ? '三段的活都干完了：点一下把这条想法定稿归档，之后可以在 设置 → Thoughts Center 回看。'
-            : `你觉得第${phase}段「${PHASE_LABELS[phase] || ''}」聊够了就点这里，不用等 AI 来问。`
+            : `你觉得第${phase}段「${PHASE_LABELS[phase] || ''}」聊够了就点这里，不用等 AI 来问。` +
+              (phase === 2 && debate
+                ? debate.hasDebate
+                  ? ` 辩论已完成：${debate.presentable ? debate.presentable.length : 0} 条批判进入结果。`
+                  : debate.debateStarted || debate.debateSkipped === 'use-agent-subagent'
+                    ? ' 辩论进行中，等裁决回写。'
+                    : debate.debateSkipped
+                      ? ` 辩论未进行（${debate.debateSkipped}），批判未经对手验证。`
+                      : ' 尚未发起辩论。'
+                : '')
 
-      const parts = []
+      const noRecord = !current
+      // 段位、推进、开关全塞进同一个按钮：主体点开关，右边内嵌一小块点推进。
+      // 这样插件只占一个按键，不再"开/段位/推进"三块并排。
+      const mainTitle = on
+        ? `梳理中 · 第${phase || 1}段「${PHASE_LABELS[phase || 1] || ''}」。点主体关掉；点右边的「${phase >= 3 ? '归档' : '推进'}」进下一段。也可以直接在输入框说"进第二段"。${flash || ''}`
+        : '开启梳理：把模糊想法聊成成稿。开启后这里会显示当前第几段。'
 
-      parts.push(
-        h(
-          'button',
-          {
-            key: 'toggle',
-            type: 'button',
-            onClick: toggle,
-            disabled: busy || !ready,
-            title: on
-              ? '梳理模式已开：AI 会用提问和质疑帮你把想法推成成稿，并记进 Thoughts Center。再点一下关掉。'
-              : '开启梳理模式：把模糊的想法聊成一个能写出来、能讲出来的完整东西。',
-            'aria-pressed': on ? 'true' : 'false',
-            style: {
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: 6,
-              height: 26,
-              padding: '0 10px',
-              borderRadius: 13,
-              cursor: busy ? 'progress' : 'pointer',
-              fontSize: 11,
-              fontWeight: 600,
-              lineHeight: 1,
-              whiteSpace: 'nowrap',
-              border: '1px solid ' + (on ? C.accent : C.border),
-              background: on ? 'color-mix(in srgb, ' + C.accent + ' 16%, transparent)' : 'transparent',
-              color: on ? C.accent : C.muted,
-              transition: 'background 120ms ease, color 120ms ease, border-color 120ms ease',
-              opacity: ready ? 1 : 0.6,
-            },
-          },
-          h('span', { 'aria-hidden': 'true', style: { fontSize: 12 } }, '💭'),
-          on ? '梳理 开' : '梳理 关',
-        ),
-      )
-
-      // 刚开的新会话里，想法还是空的，这时候不该摆「推进到第 N 段」——
-      // 一句都还没聊，哪来的「这一段够了」。
-      if (on && current && current.filled) {
-        parts.push(
-          h(
-            'button',
+      // 推进区（按钮内部的一小块，点击不触发开关）
+      const advanceZone = on
+        ? h(
+            'span',
             {
-              key: 'advance',
-              type: 'button',
-              onClick: advance,
-              disabled: busy,
+              key: 'adv',
+              role: 'button',
               title: advanceTitle,
+              onClick: (event) => {
+                if (event && typeof event.stopPropagation === 'function') event.stopPropagation()
+                if (!noRecord && !busy) advance()
+              },
               style: {
                 display: 'inline-flex',
                 alignItems: 'center',
-                gap: 4,
-                height: 26,
-                padding: '0 10px',
-                borderRadius: 13,
-                cursor: busy ? 'progress' : 'pointer',
-                fontSize: 11,
-                fontWeight: 600,
-                lineHeight: 1,
-                whiteSpace: 'nowrap',
-                border: '1px dashed ' + (pending ? '#d9534f' : C.border),
-                background: 'transparent',
-                color: pending ? '#d9534f' : C.muted,
-                opacity: busy ? 0.6 : 1,
+                gap: 2,
+                padding: '2px 6px',
+                marginLeft: 4,
+                borderRadius: 9,
+                borderLeft: '1px solid ' + (pending ? '#d9534f' : C.border),
+                color: pending ? '#d9534f' : C.accent,
+                fontSize: 10.5,
+                fontWeight: 700,
+                cursor: noRecord ? 'default' : busy ? 'progress' : 'pointer',
+                opacity: noRecord ? 0.55 : 1,
               },
             },
-            advanceLabel,
-            ' →',
-          ),
-        )
-      }
+            phase >= 3 ? '归档' : `→${phase ? phase + 1 : 2}`,
+          )
+        : null
 
-      if (flash) {
-        parts.push(
-          h('span', { key: 'flash', style: { fontSize: 10, color: C.faint, whiteSpace: 'nowrap' } }, flash),
-        )
-      }
-
-      return h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: 6 } }, parts)
+      return h(
+        'button',
+        {
+          key: 'toggle',
+          type: 'button',
+          onClick: toggle,
+          disabled: busy || !ready,
+          title: mainTitle,
+          'aria-pressed' : on ? 'true' : 'false',
+          style: {
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: 5,
+            height: 26,
+            padding: '0 8px',
+            borderRadius: 13,
+            cursor: busy ? 'progress' : 'pointer',
+            fontSize: 11,
+            fontWeight: 600,
+            lineHeight: 1,
+            whiteSpace: 'nowrap',
+            border: '1px solid ' + (on ? C.accent : C.border),
+            background: on ? 'color-mix(in srgb, ' + C.accent + ' 16%, transparent)' : 'transparent',
+            color: on ? C.accent : C.muted,
+            transition: 'background 120ms ease, color 120ms ease, border-color 120ms ease',
+            opacity: ready ? 1 : 0.6,
+          },
+        },
+        h('span', { 'aria-hidden': 'true', style: { fontSize: 12 } }, '💭'),
+        on
+          ? h('span', null, phase ? `${phase}·${PHASE_SHORT[phase] || ''}` : '梳理·开')
+          : h('span', null, '梳理'),
+        advanceZone,
+      )
     }
 
     // ============================================================
@@ -1507,6 +1906,17 @@ window.__ModuleLoader__.load({
       const [thought, setThought] = useState(null)
       const [gate, setGate] = useState(null)
       const [failed, setFailed] = useState(false)
+      const [continuing, setContinuing] = useState(false)
+      const [skipBusy, setSkipBusy] = useState(false)
+      const [notice, setNotice] = useState('')
+
+      const reload = useCallback(() => {
+        return apiGet('/thought?id=' + encodeURIComponent(props.id))
+          .then((data) => {
+            setThought(data && data.thought ? data.thought : null)
+            setGate(data && data.gate ? data.gate : null)
+          })
+      }, [props.id])
 
       useEffect(() => {
         let dead = false
@@ -1524,6 +1934,28 @@ window.__ModuleLoader__.load({
           dead = true
         }
       }, [props.id])
+
+      const continueInChat = useCallback(() => {
+        if (!thought || continuing) return
+        setContinuing(true)
+        setNotice('')
+        openContinueThoughtSession(thought)
+          .then((res) => {
+            if (res && res.ok) setNotice(res.reason || '已在新会话打开，输入框已填好')
+            else setNotice((res && res.reason) || '没能打开会话，再试一次')
+          })
+          .catch(() => setNotice('没能打开会话，再试一次'))
+          .then(() => setContinuing(false))
+      }, [thought, continuing])
+
+      const skipDebate = useCallback(() => {
+        if (!thought || skipBusy) return
+        setSkipBusy(true)
+        apiPost('/debate/skip', { id: thought.id, reason: 'user' })
+          .then(() => reload())
+          .catch(() => setNotice('标记跳过失败，再试一次'))
+          .then(() => setSkipBusy(false))
+      }, [thought, skipBusy, reload])
 
       const remove = useCallback(() => {
         if (!thought) return
@@ -1569,6 +2001,22 @@ window.__ModuleLoader__.load({
           }, '← 全部'),
           h('span', { style: { fontSize: 10, color: C.faint } }, `${thought.genre} · ${STAGE_LABELS[thought.stage] || thought.stage} · ${PHASE_LABELS[thought.phase] || '梳理'} · ${formatTime(thought.updatedAt)}`),
           h('span', { style: { flex: '1 1 auto' } }),
+          h('button', {
+            type: 'button',
+            onClick: continueInChat,
+            disabled: continuing,
+            title: '新开对话并绑定这条思路，继续往下梳理',
+            style: {
+              padding: '3px 10px',
+              borderRadius: 8,
+              border: '1px solid ' + C.accent,
+              background: 'color-mix(in srgb, ' + C.accent + ' 14%, transparent)',
+              color: C.accent,
+              cursor: continuing ? 'progress' : 'pointer',
+              fontSize: 11,
+              fontWeight: 600,
+            },
+          }, continuing ? '打开中…' : '继续梳理 →'),
           h('a', {
             href: API + '/export?id=' + encodeURIComponent(thought.id),
             download: `thought-${thought.id}.md`,
@@ -1588,7 +2036,12 @@ window.__ModuleLoader__.load({
             },
           }, '删除'),
         ),
+        notice ? h('div', { style: { fontSize: 11, color: C.accent, marginBottom: 8 } }, notice) : null,
         h('h2', { style: { fontSize: 17, fontWeight: 650, margin: '0 0 10px', color: C.text, lineHeight: 1.35 } }, thought.title || '未命名想法'),
+
+        (Number(thought.schemaVersion) || 1) < 2
+          ? h('div', { style: { fontSize: 11, color: '#d18b00', marginBottom: 10 } }, '旧版三段（梳理·批判·调研），按当时的口径存档，未套用新的扩面·深挖·梳理流程。')
+          : null,
 
         thought.summary
           ? h(
@@ -1598,12 +2051,6 @@ window.__ModuleLoader__.load({
               h('div', { style: { fontSize: 13, lineHeight: 1.7, color: C.text } }, thought.summary),
             )
           : null,
-
-        h(
-          'div',
-          { style: { fontSize: 11, color: C.faint, marginBottom: 12 } },
-          '推进提醒：' + [1, 2, 3].map((id) => `${id}段${(thought.advanceAsked || {})[String(id)] ? '已问' : '未问'}`).join(' · '),
-        ),
 
         gate && Array.isArray(gate.items) && gate.items.length
           ? h(
@@ -1646,6 +2093,91 @@ window.__ModuleLoader__.load({
                   'div',
                   { style: { fontSize: 12.5, lineHeight: 1.75, color: C.text, whiteSpace: 'pre-wrap', wordBreak: 'break-word' } },
                   String(notes[String(id)]).trim(),
+                ),
+              ),
+            ),
+          )
+        })(),
+
+        // 第一段：知识增量清单。
+        (() => {
+          const knowledge = Array.isArray(thought.knowledge) ? thought.knowledge : []
+          if (!knowledge.length) return null
+          return h(
+            'div',
+            { style: sectionStyle },
+            h('div', { style: h3Style }, '知识增量（第一段）'),
+            h(
+              'ul',
+              { style: { margin: 0, paddingLeft: 18, fontSize: 12.5, lineHeight: 1.75, color: C.text } },
+              knowledge.map((k, index) =>
+                h(
+                  'li',
+                  { key: index },
+                  String(k.point || ''),
+                  k.source ? h('span', { style: { color: C.faint } }, ` · 来源：${k.source}`) : null,
+                  k.angle ? h('span', { style: { color: C.faint } }, ` 〔${k.angle}〕`) : null,
+                ),
+              ),
+            ),
+          )
+        })(),
+
+        // 第二段：批判的辩论结论。只显示确实成立 / 无定论两类，被驳倒的不呈现。
+        (() => {
+          const critiques = Array.isArray(thought.critiques) ? thought.critiques : []
+          if (!critiques.length) return null
+          const shown = critiques.filter((c) => c && (c.status === 'confirmed' || c.status === 'disputed' || c.status === 'draft' || c.status === 'pending'))
+          const verdictLabel = { confirmed: '确实成立', disputed: '无定论', draft: '草稿', pending: '待辩论' }
+          const verdictColor = { confirmed: '#d9534f', disputed: '#d18b00', draft: C.muted, pending: C.muted }
+          const skipped = thought.debateSkipped
+          const hasLogs = Array.isArray(thought.debateLogs) && thought.debateLogs.length > 0
+          const canSkip = !hasLogs && (!skipped || skipped === 'use-agent-subagent')
+          return h(
+            'div',
+            { style: sectionStyle },
+            h(
+              'div',
+              { style: { display: 'flex', alignItems: 'center', gap: 8, marginBottom: 6 } },
+              h('div', { style: { ...h3Style, margin: 0 } }, '批判 · 自审与辩论结果'),
+              canSkip
+                ? h('button', {
+                    type: 'button',
+                    onClick: skipDebate,
+                    disabled: skipBusy,
+                    style: {
+                      padding: '1px 7px',
+                      borderRadius: 6,
+                      border: '1px solid ' + C.border,
+                      background: 'transparent',
+                      color: C.muted,
+                      fontSize: 10.5,
+                      cursor: skipBusy ? 'progress' : 'pointer',
+                    },
+                  }, skipBusy ? '标记中…' : '标记跳过辩论')
+                : null,
+            ),
+            skipped && skipped !== 'use-agent-subagent'
+              ? h('div', { style: { fontSize: 11, color: '#d18b00', marginBottom: 8 } }, `辩论未进行（${skipped}），以下批判未经对手验证。`)
+              : null,
+            h(
+              'div',
+              { style: { display: 'flex', flexDirection: 'column', gap: 8 } },
+              shown.map((c) =>
+                h(
+                  'div',
+                  { key: c.id || c.claim, style: { borderLeft: '3px solid ' + (verdictColor[c.status] || C.border), paddingLeft: 10 } },
+                  h(
+                    'div',
+                    { style: { fontSize: 12.5, lineHeight: 1.6, color: C.text } },
+                    `[${verdictLabel[c.status] || c.status}] ${c.claim || ''}`,
+                  ),
+                  c.evidence
+                    ? h('div', { style: { fontSize: 11, lineHeight: 1.6, color: C.faint, marginTop: 2 } }, `证据：${c.evidence}`)
+                    : null,
+                  c.debate && c.debate.opponentReason
+                    ? h('div', { style: { fontSize: 11, lineHeight: 1.6, color: C.muted, marginTop: 2 } }, `对手意见：${c.debate.opponentReason}`)
+                    : null,
                 ),
               ),
             ),
@@ -1842,13 +2374,54 @@ window.__ModuleLoader__.load({
                     h(
                       'div',
                       { style: { fontSize: 12.5, lineHeight: 1.6, whiteSpace: 'pre-wrap', wordBreak: 'break-word' } },
+                      spark.starred ? h('span', { style: { color: '#d18b00', marginRight: 4 } }, '★ ') : null,
                       spark.text,
                     ),
                     h(
                       'div',
                       { style: { display: 'flex', alignItems: 'center', gap: 10, marginTop: 8, fontSize: 11, color: C.faint } },
                       h('span', null, formatTime(spark.createdAt)),
+                      Array.isArray(spark.tags) && spark.tags.length
+                        ? h('span', null, spark.tags.map((t) => '#' + t).join(' '))
+                        : null,
                       spark.thoughtId ? h('span', { style: { color: C.accent } }, '已开过思路') : h('span', null, '还没研究过'),
+                      h(
+                        'button',
+                        {
+                          type: 'button',
+                          title: '新开对话梳理这条随想',
+                          onClick: () => {
+                            openResearchSession(spark, suggestOpening(spark))
+                              .then(() => loadSparks())
+                              .catch(() => {})
+                          },
+                          style: {
+                            padding: 0,
+                            border: 'none',
+                            background: 'transparent',
+                            color: C.accent,
+                            fontSize: 11,
+                            cursor: 'pointer',
+                            textDecoration: 'underline',
+                            textDecorationStyle: 'dotted',
+                          },
+                        },
+                        spark.thoughtId ? '再研究一次 →' : '去研究 →',
+                      ),
+                      h(
+                        'button',
+                        {
+                          type: 'button',
+                          title: spark.starred ? '取消星标' : '标星标',
+                          onClick: () => {
+                            apiPost('/spark/star', { id: spark.id })
+                              .then(loadSparks)
+                              .catch(() => {})
+                          },
+                          style: { padding: 0, border: 'none', background: 'transparent', color: spark.starred ? '#d18b00' : C.faint, fontSize: 13, cursor: 'pointer' },
+                        },
+                        spark.starred ? '★' : '☆',
+                      ),
                       h(
                         'button',
                         {
