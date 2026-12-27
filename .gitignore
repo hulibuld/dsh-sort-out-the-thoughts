@@ -9,3 +9,12 @@ __pycache__/
 .env
 .env.local
 .env.*.local
+
+# 本地交接与规划文档，不上传
+交接文档.md
+设计规划-v0.4.md
+计划书.md
+进度.md
+docs/进度.md
+docs/随想本改造-计划书.md
+docs/v0.5-重构计划书.md

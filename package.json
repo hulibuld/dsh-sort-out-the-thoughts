@@ -1,8 +1,8 @@
 {
   "name": "dsh-sort-out-the-thoughts",
-  "version": "0.3.10",
+  "version": "0.5.0",
   "type": "module",
-  "description": "对话里一个开关进入梳理模式；按「梳理 → 批判 → 调研」三段把模糊想法推成成稿，按体裁存档在 设置 → Thoughts Center。输入框旁另有「随想记录本」，碎灵感先存着，一键开梳。",
+  "description": "对话里一个开关进入梳理模式；按「扩知识面 → 增深度 → 梳理清晰」三段把模糊想法推成成稿。第二段批判先自审、再由反对者子代理辩论，只把站得住或无定论的批判呈现给你。随包 4 个精简方法 skill，按体裁存档在 设置 → Thoughts Center；附带可快捷隐藏的「随想记录本」悬浮球，碎灵感先存着，一键开梳。",
   "author": "hulibuld (https://github.com/hulibuld)",
   "repository": {
     "type": "git",
@@ -26,12 +26,14 @@
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
+    "./skills/*": "./skills/*",
     "./package.json": "./package.json"
   },
   "files": [
     "index.js",
     "client.js",
     "lib",
+    "skills",
     "icon.svg",
     "cordis.patch.yml",
     "README.md",
@@ -41,7 +43,8 @@
     "node": "^22.19.0 || >=24.0.0"
   },
   "scripts": {
-    "check": "node --check index.js && node --check client.js"
+    "check": "node --check index.js && node --check client.js && node --check lib/store.js && node --check lib/routes.js",
+    "test": "node 测试-回归.mjs"
   },
   "dsh": {
     "bundle": {
