@@ -40,7 +40,8 @@
     "LICENSE"
   ],
   "engines": {
-    "node": "^22.19.0 || >=24.0.0"
+    "node": "^22.19.0 || >=24.0.0",
+    "dsh": ">=0.2.0-rc.1 <0.5.0-0"
   },
   "scripts": {
     "check": "node --check index.js && node --check client.js && node --check lib/store.js && node --check lib/routes.js",
@@ -58,7 +59,7 @@
       ]
     },
     "engines": {
-      "dsh": ">=0.2.0-rc.1"
+      "dsh": ">=0.2.0-rc.1 <0.5.0-0"
     }
   },
   "peerDependencies": {
